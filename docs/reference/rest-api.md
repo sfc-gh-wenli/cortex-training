@@ -1765,13 +1765,15 @@ that it is set under `vllm_config`.
 
 On server versions that include this behavior, a weight sync that times out
 (after 30 minutes per sampling target), is cancelled with `cancel_request`, or
-fails on either side stops both the training and the sampling sub-job, because
-neither side of the transfer can continue without the other. The job then
-fails with `failure.code` `runtime_sub_job_failed` and a message saying that a
-weight sync between the training and sampling sub-jobs failed or timed out. A
-sub-job that had already failed for its own reason, such as running out of GPU
-memory, reports that reason instead. Create a new job, resuming from your last
-checkpoint if you have one.
+fails on either side stops the sub-jobs still in the transfer, usually both the
+training and the sampling sub-job, because a side left in the transfer cannot
+continue without the other. A sync the sampling sub-job refuses before the
+transfer starts stops neither. When a sub-job is stopped, the job fails with
+`failure.code` `runtime_sub_job_failed` and a message saying that a weight sync
+between the training and sampling sub-jobs did not complete. A sub-job that had
+already failed for its own reason, such as running out of GPU memory, reports
+that reason instead. Create a new job, resuming from your last checkpoint if you
+have one.
 
 ### 7.3 LoRA adapter sync
 
