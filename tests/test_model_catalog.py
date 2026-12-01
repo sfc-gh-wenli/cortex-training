@@ -80,7 +80,8 @@ EXPECTED_FILES = {
     "google/medgemma-1.5-4b-it": _FULL_STANDARD_LONG,
     "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16": _FULL_STANDARD_LONG,
     "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16": _FULL_STANDARD_LONG,
-    "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16": _FULL_STANDARD_LONG,
+    "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16": _FULL_STANDARD_LONG
+    + ["standard/h200-inference-lora", "standard/h200-training-lora"],
     "zai-org/GLM-5.3": ["standard/h200-inference-full", "long/h200-inference-full"],
     "zai-org/GLM-5.3-Flash": [
         "standard/h200-inference-full",
@@ -122,10 +123,10 @@ def _config(body: dict) -> dict:
 def test_checked_in_catalog_is_valid():
     assert validate_catalog() == {
         "models": 23,
-        "files": 109,
-        "training": 52,
-        "inference": 57,
-        "rl": 50,
+        "files": 111,
+        "training": 53,
+        "inference": 58,
+        "rl": 51,
         "distillation": 1,
     }
 

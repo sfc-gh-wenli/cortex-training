@@ -74,7 +74,11 @@ prompts with its own tokenizer.
   speculative decoding with it may accept fewer draft tokens after fine-tuning.
   Full-parameter training runs on 32 H200s (EP32, SP8); sequence parallelism is
   capped at 8 because the Mamba layers have 8 groups. Sampling serves the
-  checkpoint with TP4 on four H200s. There are no LoRA files.
+  checkpoint with TP4 on four H200s. The `standard` tier also has LoRA files:
+  rank-32 adapters on `q_proj`, `k_proj`, `v_proj` and `o_proj` on eight H200s
+  (EP8), sampled with TP4 on four. The LoRA sampler decodes video with
+  PyNvVideoCodec and keeps every video token (`video_pruning_rate` 0), so a
+  sampled video's tokens match the ones the training client computes.
 - **Inkling 2 Small:** LoRA training uses the `arctic` provider and
   FlexAttention on 32 H200s across four nodes (EP32/SP8, ZeRO-2), with
   rank-16 adapters on the attention `wq_du`/`wv_dv` projections and the routed
