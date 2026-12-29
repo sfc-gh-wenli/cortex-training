@@ -1,11 +1,11 @@
 {
-  "_comment": "Qwen3-TTS voice fine-tuning overrides: names the voice the saved checkpoints speak as, Hi-Fi TTS narrator 9017.",
+  "_comment": "Qwen3-TTS voice fine-tuning overrides: names the voice the saved checkpoints speak as, VCTK speaker p280.",
   "sub_job_configs": [
     {
       "job_type": "training",
       "training_config": {
         "qwen3_tts": {
-          "speaker_name": "hifitts_9017"
+          "speaker_name": "vctk_p280"
         }
       }
     }

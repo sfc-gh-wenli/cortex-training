@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from cortex_training import wire
@@ -112,15 +113,15 @@ def test_each_pass_trains_on_every_row_at_most_once():
 # ─── The job ────────────────────────────────────────────────────────────────
 
 
-def test_the_job_fine_tunes_qwen3_tts_as_the_narrator_voice():
+def test_the_job_fine_tunes_qwen3_tts_as_the_vctk_p280_voice():
     body = train.job_body(train.Config(data_path="unused"))
 
     (sub,) = body["sub_job_configs"]
     training = sub["training_config"]
     assert sub["model_name"] == "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
     assert training["model_provider"] == "qwen3_tts"
-    assert training["qwen3_tts"] == {"speaker_name": "hifitts_9017"}
-    assert (training["n_gpus"], training["train_batch_size"], training["optimizer"]["lr"]) == (1, 8, 2e-05)
+    assert training["qwen3_tts"] == {"speaker_name": "vctk_p280"}
+    assert (training["n_gpus"], training["train_batch_size"], training["optimizer"]["lr"]) == (1, 8, 1e-05)
 
 
 def test_the_cli_command_names_the_connection_the_run_used():
@@ -172,7 +173,7 @@ def test_training_sends_speech_batches_and_saves_the_voice(monkeypatch, tmp_path
     assert logged[0]["optim/grad_norm"] == 1.0
     assert rates == [m["lr"] for m in logged] and rates[0] == max(rates)
     assert saves == ["weights-only", "weights-only"]
-    assert result == {"job_id": "job-1", "checkpoint": {"checkpoint_id": "cp_2"}, "speaker": "hifitts_9017"}
+    assert result == {"job_id": "job-1", "checkpoint": {"checkpoint_id": "cp_2"}, "speaker": "vctk_p280"}
 
 
 # ─── Speaking ───────────────────────────────────────────────────────────────
@@ -196,6 +197,25 @@ def test_the_word_error_rate_counts_word_edits_over_the_reference():
     assert speak.word_error_rate("the quick brown fox", "the quick brown box") == 0.25
     assert speak.word_error_rate("the quick brown fox", "quick brown fox jumps") == 0.5
     assert speak.word_error_rate("", "anything") == 1.0
+
+
+def test_a_vctk_speaker_splits_into_reference_heldout_and_training_clips():
+    from recipes.qwen3_tts import prepare_data
+
+    # 60 clips of 4 seconds each, named by their position in sentence order.
+    clips = [(f"line {i}", np.zeros(4 * task.SAMPLE_RATE, dtype=np.float32)) for i in range(60)]
+    config = prepare_data.Config(out_path="unused", n_heldout=24, ref_seconds=10.0)
+
+    reference, heldout, train_clips = prepare_data.split_clips(config, clips)
+
+    names = lambda part: [text for text, _ in part]  # noqa: E731
+    assert names(heldout) == [f"line {i}" for i in range(36, 60)]
+    # Consecutive clips from the 30th until they reach 10 seconds: three of 4 seconds.
+    assert names(reference) == ["line 30", "line 31", "line 32"]
+    assert names(train_clips) == [f"line {i}" for i in list(range(30)) + [33, 34, 35]]
+
+    with pytest.raises(ValueError, match="too few to split"):
+        prepare_data.split_clips(config, clips[:54])
 
 
 def test_similarity_is_scored_against_each_lines_recording_and_real_against_real(monkeypatch):

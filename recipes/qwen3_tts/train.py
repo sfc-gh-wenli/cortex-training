@@ -71,7 +71,7 @@ class Config:
     warmup_ratio: float = 0.05
     min_lr_ratio: float = 0.1
 
-    epochs: float = 3.0
+    epochs: float = 6.0
     max_steps: int | None = None
     seed: int = 42
     save_every: int = 0

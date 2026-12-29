@@ -16,8 +16,13 @@
 Qwen3-TTS-Tokenizer-12Hz codes, the mel features of a few reference clips, and held-out lines with their real
 recordings, in one file for ``train.py``.
 
-The speaker is a narrator of Hi-Fi TTS (CC BY 4.0, audiobook narration at 44.1 kHz), ``9017`` unless ``speaker=`` names
-another of its clean narrators (``92``, ``6097``), or the single speaker of LJSpeech with ``dataset=lj_speech``.
+The speaker is a VCTK speaker (CC BY 4.0, about 400 read sentences each, 110 speakers of English with their accents),
+``p280`` (French-accented) unless ``speaker=`` names another; a narrator of Hi-Fi TTS with ``dataset=hifi_tts`` (``9017``,
+``92`` or ``6097``); or the single speaker of LJSpeech with ``dataset=lj_speech``.
+
+A VCTK speaker's clips (microphone 1, in sentence order) split into the last ``n_heldout`` held out, a reference of
+consecutive clips from the 30th up to ``ref_seconds``, and the rest to train on. Hi-Fi TTS and LJSpeech take the first
+``n_ref_clips`` clips as the reference, the next ``n_heldout`` as held out, then ``train_hours`` of training clips.
 
 Needs the ``qwen-tts`` package, which pins its own transformers, so run it in an environment of its own:
 
@@ -30,7 +35,9 @@ from __future__ import annotations
 import io
 import logging
 from collections.abc import Iterator
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import chz
 import torch
@@ -46,19 +53,25 @@ HIFI_TTS = "MikhailT/hifi-tts"
 LJ_SPEECH = "keithito/lj_speech"
 LJ_SPEECH_REVISION = "refs/convert/parquet"
 LJ_SPEECH_SHARDS = [f"main/train/{index:04d}.parquet" for index in range(8)]
+VCTK = "sanchit-gandhi/vctk"
+VCTK_REVISION = "73ef4ee7d49a6fed4ea1efd65f82b4c95faeb9de"
+# The first VCTK reference clip: past the passages every speaker reads, so the reference is the speaker's own text.
+VCTK_REF_START = 30
 
 
 @chz.chz
 class Config:
     out_path: str
     model: str = "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
-    # "hifi_tts" (one narrator, speaker=) or "lj_speech".
-    dataset: str = "hifi_tts"
-    speaker: str = "9017"
-    # Hours of audio to train on, after the reference clips and the held-out lines are set aside.
+    # "vctk" (speaker= p225 to s5), "hifi_tts" (speaker= 9017, 92 or 6097) or "lj_speech".
+    dataset: str = "vctk"
+    speaker: str = "p280"
+    # Hours of audio to train on, at most, after the reference clips and the held-out lines are set aside.
     train_hours: float = 4.0
-    n_heldout: int = 16
-    # The clips whose voice the model takes, kept out of training: their mel features are laid end to end.
+    n_heldout: int = 24
+    # The clips whose voice the model takes, kept out of training: their mel features are laid end to end. VCTK takes
+    # clips up to ref_seconds; Hi-Fi TTS and LJSpeech take n_ref_clips.
+    ref_seconds: float = 10.0
     n_ref_clips: int = 8
     min_seconds: float = 1.0
     max_seconds: float = 15.0
@@ -87,8 +100,67 @@ def _hifi_tts_shards(speaker: str) -> list[str]:
     return shards
 
 
+def _vctk_shards(speaker: str) -> list[str]:
+    """The VCTK shards that hold ``speaker`` (rows are in speaker order), from each shard's footer statistics."""
+    import pyarrow.parquet as pq
+    from huggingface_hub import HfApi
+    from huggingface_hub import HfFileSystem
+
+    fs = HfFileSystem()
+    files = sorted(
+        s.rfilename for s in HfApi().dataset_info(VCTK, revision=VCTK_REVISION).siblings if s.rfilename.endswith(".parquet")
+    )
+    shards = []
+    for name in files:
+        with fs.open(f"datasets/{VCTK}@{VCTK_REVISION}/{name}", block_size=1 << 16) as handle:
+            meta = pq.ParquetFile(handle).metadata
+        column = meta.schema.names.index("speaker_id")
+        stats = [meta.row_group(i).column(column).statistics for i in range(meta.num_row_groups)]
+        if any(s is None or not s.has_min_max or s.min <= speaker <= s.max for s in stats):
+            shards.append(name)
+    if not shards:
+        raise ValueError(f"VCTK has no speaker {speaker!r}; its speakers are p225 to p376 and s5")
+    return shards
+
+
+def vctk_clips(config: Config) -> list[tuple[str, object]]:
+    """The VCTK speaker's microphone-1 clips at 24 kHz with their transcripts, in sentence order."""
+    import librosa
+    import pandas as pd
+    import soundfile as sf
+    from huggingface_hub import hf_hub_download
+
+    clips = []
+    for name in _vctk_shards(config.speaker):
+        frame = pd.read_parquet(hf_hub_download(VCTK, name, repo_type="dataset", revision=VCTK_REVISION))
+        frame = frame[(frame["speaker_id"] == config.speaker) & frame["file"].str.endswith("_mic1.flac")]
+        for text_id, text, audio in zip(frame["text_id"], frame["text"], frame["audio"]):
+            wav, sr = sf.read(io.BytesIO(audio["bytes"]), dtype="float32")
+            if wav.ndim > 1:
+                wav = wav.mean(axis=1)
+            if config.min_seconds * sr <= len(wav) <= config.max_seconds * sr:
+                clips.append((text_id, text.strip(), librosa.resample(wav, orig_sr=sr, target_sr=SAMPLE_RATE)))
+    return [(text, wav) for _, text, wav in sorted(clips, key=lambda clip: clip[0])]
+
+
+def split_clips(config: Config, clips: Sequence[tuple[str, Any]]) -> tuple[list, list, list]:
+    """``(reference, heldout, train)`` of a VCTK speaker's clips in sentence order, as the module docstring says."""
+    if len(clips) < VCTK_REF_START + config.n_heldout + 1:
+        raise ValueError(f"{config.speaker} has {len(clips)} usable clips, too few to split")
+    heldout = list(clips[-config.n_heldout :])
+    reference, seconds = [], 0.0
+    for clip in clips[VCTK_REF_START : -config.n_heldout]:
+        reference.append(clip)
+        seconds += len(clip[1]) / SAMPLE_RATE
+        if seconds >= config.ref_seconds:
+            break
+    used = VCTK_REF_START + len(reference)
+    train = list(clips[:VCTK_REF_START]) + list(clips[used : -config.n_heldout])
+    return reference, heldout, train
+
+
 def iter_clips(config: Config) -> Iterator[tuple[str, object]]:
-    """The speaker's clips at 24 kHz with their normalized transcripts, in dataset order."""
+    """The Hi-Fi TTS narrator's or LJSpeech's clips at 24 kHz with their normalized transcripts, in dataset order."""
     import librosa
     import pandas as pd
     import soundfile as sf
@@ -101,7 +173,7 @@ def iter_clips(config: Config) -> Iterator[tuple[str, object]]:
         shards = [(LJ_SPEECH, name, LJ_SPEECH_REVISION) for name in LJ_SPEECH_SHARDS]
         text_column = "normalized_text"
     else:
-        raise ValueError(f"dataset must be 'hifi_tts' or 'lj_speech', got {config.dataset!r}")
+        raise ValueError(f"dataset must be 'vctk', 'hifi_tts' or 'lj_speech', got {config.dataset!r}")
     for repo, name, revision in shards:
         frame = pd.read_parquet(hf_hub_download(repo, name, repo_type="dataset", revision=revision))
         if config.dataset == "hifi_tts":
@@ -141,9 +213,13 @@ def prepare(config: Config) -> SpeechData:
     tokenizer = AutoTokenizer.from_pretrained(model_dir)
     codec = Qwen3TTSTokenizer.from_pretrained(str(model_dir / "speech_tokenizer"), device_map=config.device)
 
-    clips = iter_clips(config)
-    reference = [next(clips) for _ in range(config.n_ref_clips)]
-    heldout = [next(clips) for _ in range(config.n_heldout)]
+    if config.dataset == "vctk":
+        reference, heldout, speaker_clips = split_clips(config, vctk_clips(config))
+        clips = iter(speaker_clips)
+    else:
+        clips = iter_clips(config)
+        reference = [next(clips) for _ in range(config.n_ref_clips)]
+        heldout = [next(clips) for _ in range(config.n_heldout)]
     train_clips, seconds = [], 0.0
     for text, wav in clips:
         train_clips.append((text, wav))
