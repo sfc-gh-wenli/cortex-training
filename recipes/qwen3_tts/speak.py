@@ -12,13 +12,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Speak with a fine-tuned Qwen3-TTS voice, and check that it is intelligible.
+"""Speak with a fine-tuned Qwen3-TTS voice, and measure how close it comes to the speaker.
 
-Synthesizes the held-out transcripts ``prepare_data.py`` set aside (or ``text=``) with a downloaded custom-voice
-checkpoint, writes one WAV per transcript, transcribes each with Whisper and reports the word error rate. Needs the
-``qwen-tts`` package, like ``prepare_data.py``:
+Synthesizes the held-out lines ``prepare_data.py`` set aside (or ``text=``) with a downloaded custom-voice checkpoint and
+writes one WAV per line. It then transcribes each with Whisper-large-v3 for the word error rate. Where the data file
+holds the real recordings of the lines, it also reports the pace (generated over real duration) and the speaker
+similarity to the recording, with the speaker-verification model Seed-TTS-eval uses (WavLM-large and ECAPA-TDNN), and
+the same similarity between consecutive real recordings: the score of the speaker against themselves, the ceiling.
+Needs the ``qwen-tts`` package, like ``prepare_data.py``:
 
-    python -m recipes.qwen3_tts.speak checkpoint=./voice data_path=/path/to/lj_speech.pt
+    python -m recipes.qwen3_tts.speak checkpoint=./voice data_path=/path/to/narrator.pt
 """
 
 from __future__ import annotations
@@ -39,7 +42,7 @@ logger = logging.getLogger(__name__)
 class Config:
     # The custom-voice checkpoint: the directory `cortex-training download-checkpoint` wrote, or the model directory.
     checkpoint: str
-    # prepare_data.py's file, whose held-out transcripts are spoken; or one transcript with text=.
+    # prepare_data.py's file, whose held-out lines are spoken; or one line with text=.
     data_path: str | None = None
     text: str | None = None
     max_texts: int = 16
@@ -47,8 +50,14 @@ class Config:
     speaker: str | None = None
     language: str = "English"
     out_dir: str = "voice_samples"
-    # The speech recognizer that checks the audio; None skips the check.
-    asr_model: str | None = "openai/whisper-small.en"
+    seed: int = 0
+    # The speech recognizer that checks the audio; None skips the check. A small model mishears unusual text (archaic
+    # English, names) and reads it as the voice's error.
+    asr_model: str | None = "openai/whisper-large-v3"
+    # The speaker-verification model that compares the audio with the real recordings; None skips the comparison. Its
+    # code runs from the Hub (trust_remote_code), so it is pinned to the revision that was read.
+    similarity_model: str | None = "prj-beatrice/unispeech-wavlm-large-ecapa-tdnn-torch-native"
+    similarity_revision: str | None = "13ad4fcc740cbd47992bcc2aaa59186d4072b7c9"
     device: str = "cpu"
 
 
@@ -81,21 +90,25 @@ def checkpoint_dir(path: str) -> Path:
     return found[0]
 
 
-def transcripts(config: Config) -> list[str]:
+def held_out_lines(config: Config) -> list[tuple[str, Any]]:
+    """The lines to speak, each with its real 24 kHz recording when the data file holds one."""
     if config.text:
-        return [config.text]
+        return [(config.text, None)]
     if not config.data_path:
         raise ValueError("pass data_path= (prepare_data.py's file) or text=")
     from recipes.qwen3_tts.task import SpeechData
 
-    return SpeechData.load(config.data_path).heldout[: config.max_texts]
+    data = SpeechData.load(config.data_path)
+    recordings = data.heldout_audio or [None] * len(data.heldout)
+    return list(zip(data.heldout, recordings))[: config.max_texts]
 
 
-def speak(config: Config, texts: Sequence[str]) -> list[dict[str, Any]]:
+def speak(config: Config, lines: Sequence[tuple[str, Any]]) -> list[dict[str, Any]]:
     import soundfile as sf
     import torch
     from qwen_tts import Qwen3TTSModel
 
+    torch.manual_seed(config.seed)
     tts = Qwen3TTSModel.from_pretrained(str(checkpoint_dir(config.checkpoint)), dtype=torch.float32, device_map=config.device)
     speakers = list(tts.model.supported_speakers or ())
     speaker = config.speaker or (speakers[0] if len(speakers) == 1 else None)
@@ -104,12 +117,15 @@ def speak(config: Config, texts: Sequence[str]) -> list[dict[str, Any]]:
     out_dir = Path(config.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     results = []
-    for index, text in enumerate(texts):
+    for index, (text, recording) in enumerate(lines):
         wavs, sr = tts.generate_custom_voice(text=text, speaker=speaker, language=config.language)
         path = out_dir / f"{index:03d}.wav"
         sf.write(path, wavs[0], sr)
-        results.append({"text": text, "wav": str(path), "seconds": len(wavs[0]) / sr, "audio": (wavs[0], sr)})
-        logger.info("%s: %.1fs  %s", path.name, results[-1]["seconds"], text)
+        result = {"text": text, "wav": str(path), "seconds": len(wavs[0]) / sr, "audio": (wavs[0], sr)}
+        if recording is not None:
+            result["recording"] = recording.float().numpy()
+        results.append(result)
+        logger.info("%s: %.1fs  %s", path.name, result["seconds"], text)
     return results
 
 
@@ -118,23 +134,68 @@ def check_intelligibility(config: Config, results: list[dict[str, Any]]) -> floa
 
     asr = pipeline("automatic-speech-recognition", model=config.asr_model, device=config.device)
     normalize = getattr(asr.tokenizer, "normalize", lambda text: text)
+    english = {"language": "english", "task": "transcribe"} if not config.asr_model.endswith(".en") else {}
     for result in results:
         audio, sr = result["audio"]
-        result["heard"] = asr({"raw": audio, "sampling_rate": sr})["text"].strip()
+        result["heard"] = asr({"raw": audio, "sampling_rate": sr}, generate_kwargs=english)["text"].strip()
         result["wer"] = word_error_rate(normalize(result["text"]), normalize(result["heard"]))
     return sum(result["wer"] for result in results) / len(results)
 
 
+def compare_with_recordings(config: Config, results: list[dict[str, Any]]) -> dict[str, float]:
+    """Each line's pace (generated over real duration) and speaker similarity to its real recording, averaged, and the
+    ceiling: each real recording's similarity to the next one's (the speaker against themselves on other words)."""
+    import torch
+    from recipes.qwen3_tts.task import SAMPLE_RATE
+    from transformers import AutoModel
+
+    verifier = AutoModel.from_pretrained(
+        config.similarity_model, revision=config.similarity_revision, trust_remote_code=True
+    ).eval()
+
+    @torch.inference_mode()
+    def embed(wav, sr: int) -> torch.Tensor:
+        embedding = verifier(torch.as_tensor(wav, dtype=torch.float32), sampling_rate=sr).embeddings[0]
+        return torch.nn.functional.normalize(embedding, dim=-1)
+
+    real = []
+    for result in results:
+        audio, sr = result["audio"]
+        recording = result.pop("recording")
+        real.append(embed(recording, SAMPLE_RATE))
+        result["pace"] = result["seconds"] / (len(recording) / SAMPLE_RATE)
+        result["similarity"] = float(embed(audio, sr) @ real[-1])
+    summary = {
+        "similarity": sum(r["similarity"] for r in results) / len(results),
+        "pace": sum(r["pace"] for r in results) / len(results),
+    }
+    if len(real) > 1:
+        summary["similarity_ceiling"] = sum(float(real[i] @ real[(i + 1) % len(real)]) for i in range(len(real))) / len(real)
+    return summary
+
+
 def main(config: Config) -> dict[str, Any]:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    results = speak(config, transcripts(config))
+    results = speak(config, held_out_lines(config))
     summary: dict[str, Any] = {"samples": len(results)}
     if config.asr_model:
         summary["wer"] = check_intelligibility(config, results)
         logger.info("word error rate over %d samples (%s): %.3f", len(results), config.asr_model, summary["wer"])
+    if config.similarity_model and all("recording" in result for result in results):
+        summary.update(compare_with_recordings(config, results))
+        logger.info(
+            "against the real recordings: speaker similarity %.3f (real against real: %.3f), generated/real duration %.2f",
+            summary["similarity"],
+            summary.get("similarity_ceiling", float("nan")),
+            summary["pace"],
+        )
+    for result in results:
+        result.pop("recording", None)
     with open(Path(config.out_dir) / "samples.jsonl", "w") as f:
         for result in results:
             f.write(json.dumps({key: value for key, value in result.items() if key != "audio"}) + "\n")
+    with open(Path(config.out_dir) / "summary.json", "w") as f:
+        json.dump(summary, f)
     return summary
 
 

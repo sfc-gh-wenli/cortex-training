@@ -33,6 +33,7 @@ from recipes.logging import setup_logging
 from recipes.qwen3_tts.task import LOSS_FN
 from recipes.qwen3_tts.task import SpeechData
 from recipes.qwen3_tts.task import epoch_batches
+from recipes.qwen3_tts.task import learning_rate
 from recipes.qwen3_tts.task import speech_batch
 from recipes.utils import build_job
 from recipes.utils import forward_backward
@@ -63,11 +64,14 @@ class Config:
     context: str = "standard"
     hardware: str = "h200"
     job_config: str | None = None
-    # None keeps the job's value. train_batch_size is the number of utterances a step trains on.
+    # None keeps the job's value. train_batch_size is the number of utterances a step trains on; lr is the peak of the
+    # per-step schedule: a linear warmup over warmup_ratio of the run, then a cosine decay to min_lr_ratio of the peak.
     lr: float | None = None
     train_batch_size: int | None = None
+    warmup_ratio: float = 0.05
+    min_lr_ratio: float = 0.1
 
-    epochs: float = 2.0
+    epochs: float = 3.0
     max_steps: int | None = None
     seed: int = 42
     save_every: int = 0
@@ -128,17 +132,19 @@ def train(config: Config) -> dict[str, Any]:
     if training.get("model_provider") != "qwen3_tts":
         raise ValueError(f"the job trains with model_provider={training.get('model_provider')!r}, not 'qwen3_tts'")
     batch_size = int(training["train_batch_size"])
+    peak_lr = float(training["optimizer"]["lr"])
     speaker = (training.get("qwen3_tts") or {}).get("speaker_name", "speaker")
 
     data = SpeechData.load(config.data_path)
     steps_per_epoch = len(data.train) // batch_size
     total_steps = config.max_steps or max(1, math.floor(config.epochs * steps_per_epoch))
     logger.info(
-        "training %d steps on %d utterances (%d steps per epoch, %d per step) as speaker %r",
+        "training %d steps on %d utterances (%d steps per epoch, %d per step, peak lr %g) as speaker %r",
         total_steps,
         len(data.train),
         steps_per_epoch,
         batch_size,
+        peak_lr,
         speaker,
     )
     batches = epoch_batches(len(data.train), batch_size, config.seed)
@@ -149,14 +155,18 @@ def train(config: Config) -> dict[str, Any]:
         ml_logger = setup_logging(config, client=client, job_id=job_id)
         for step in range(total_steps):
             started = time.time()
+            lr = learning_rate(
+                step, peak=peak_lr, total_steps=total_steps, warmup_ratio=config.warmup_ratio, min_ratio=config.min_lr_ratio
+            )
             rows = [data.train[i] for i in next(batches)]
             fwd_bwd = forward_backward(client, job_id, speech_batch(rows, data.ref_mel), processing={"loss_fn": LOSS_FN})
-            step_result = optimizer_step(client, job_id)
+            step_result = optimizer_step(client, job_id, learning_rate=lr)
             reported = fwd_bwd.get("metrics") or {}
             metrics: dict[str, float] = {
                 "loss": float(fwd_bwd["avg_loss"]),
                 "talker_loss": float(reported["qwen3_tts_talker_loss"]),
                 "code_predictor_loss": float(reported["qwen3_tts_sub_talker_loss"]),
+                "lr": lr,
                 "progress": step / total_steps,
                 "epoch": step / max(steps_per_epoch, 1),
                 "time_step": time.time() - started,

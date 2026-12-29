@@ -25,6 +25,7 @@ def _data(n: int = 20) -> task.SpeechData:
         heldout=["a held-out line"],
         ref_mel=torch.randn(30, task.MEL_BINS),
         ref_text="the reference",
+        heldout_audio=[torch.randn(24000).half()],
     )
 
 
@@ -42,7 +43,7 @@ def test_a_batch_carries_each_utterance_and_the_shared_reference():
     sent = frame["kwargs"]
     assert [ids.tolist() for ids in sent["text_ids"]] == [u.text_ids for u in data.train]
     assert all(torch.equal(codes, u.audio_codes) for codes, u in zip(sent["audio_codes"], data.train))
-    assert sent["ref_mel"].dtype == torch.float32 and torch.equal(sent["ref_mel"], data.ref_mel)
+    assert sent["ref_mel"].dtype == torch.float16 and torch.allclose(sent["ref_mel"].float(), data.ref_mel, atol=1e-2)
 
 
 def test_prepared_data_round_trips(tmp_path):
@@ -55,14 +56,36 @@ def test_prepared_data_round_trips(tmp_path):
     assert all(torch.equal(a.audio_codes, b.audio_codes) for a, b in zip(loaded.train, data.train))
     assert (loaded.heldout, loaded.ref_text) == (data.heldout, data.ref_text)
     assert torch.equal(loaded.ref_mel, data.ref_mel)
+    assert torch.equal(loaded.heldout_audio[0], data.heldout_audio[0])
     assert loaded.train[0].seconds == pytest.approx(4 / 12.5)
 
 
-def test_codes_and_reference_must_have_their_shapes():
+def test_data_written_before_held_out_recordings_still_loads(tmp_path):
+    data = _data(2)
+    torch.save(
+        {"train": [], "heldout": data.heldout, "ref_mel": data.ref_mel, "ref_text": data.ref_text}, tmp_path / "old.pt"
+    )
+
+    assert task.SpeechData.load(tmp_path / "old.pt").heldout_audio == []
+
+
+def test_codes_reference_and_recordings_must_fit():
     with pytest.raises(ValueError, match=r"audio_codes must be \[frames, 16\]"):
         task.Utterance("x", [1, 2, 3, 4], torch.zeros(5, 8, dtype=torch.long))
     with pytest.raises(ValueError, match=r"ref_mel must be \[frames, 128\]"):
         task.SpeechData(train=[], heldout=[], ref_mel=torch.zeros(10, 80), ref_text="")
+    with pytest.raises(ValueError, match="2 held-out recordings for 1 held-out lines"):
+        task.SpeechData(
+            train=[], heldout=["a"], ref_mel=torch.zeros(10, 128), ref_text="", heldout_audio=[torch.zeros(3)] * 2
+        )
+
+
+def test_the_learning_rate_warms_up_then_decays_to_its_floor():
+    rates = [task.learning_rate(step, peak=1e-5, total_steps=100, warmup_ratio=0.05, min_ratio=0.1) for step in range(100)]
+
+    assert rates[0] == pytest.approx(2e-6) and rates[4] == pytest.approx(1e-5)
+    assert all(a >= b for a, b in zip(rates[4:], rates[5:]))
+    assert rates[-1] == pytest.approx(1e-6, rel=0.01)
 
 
 def test_a_transcript_is_tokenized_as_qwen3_tts_reads_it():
@@ -89,14 +112,14 @@ def test_each_pass_trains_on_every_row_at_most_once():
 # ─── The job ────────────────────────────────────────────────────────────────
 
 
-def test_the_job_fine_tunes_qwen3_tts_as_the_lj_speech_voice():
+def test_the_job_fine_tunes_qwen3_tts_as_the_narrator_voice():
     body = train.job_body(train.Config(data_path="unused"))
 
     (sub,) = body["sub_job_configs"]
     training = sub["training_config"]
     assert sub["model_name"] == "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
     assert training["model_provider"] == "qwen3_tts"
-    assert training["qwen3_tts"] == {"speaker_name": "lj_speech"}
+    assert training["qwen3_tts"] == {"speaker_name": "hifitts_9017"}
     assert (training["n_gpus"], training["train_batch_size"], training["optimizer"]["lr"]) == (1, 8, 2e-05)
 
 
@@ -126,7 +149,13 @@ def test_training_sends_speech_batches_and_saves_the_voice(monkeypatch, tmp_path
     monkeypatch.setattr(train, "make_client", lambda *args: object())
     monkeypatch.setattr(train, "running_job", running_job)
     monkeypatch.setattr(train, "forward_backward", forward_backward)
-    monkeypatch.setattr(train, "optimizer_step", lambda client, job_id: {"metrics": {"grad_norm": 1.0}})
+    rates = []
+
+    def optimizer_step(client, job_id, learning_rate=None):
+        rates.append(learning_rate)
+        return {"metrics": {"grad_norm": 1.0}}
+
+    monkeypatch.setattr(train, "optimizer_step", optimizer_step)
     monkeypatch.setattr(train, "save_checkpoint", save_checkpoint)
     monkeypatch.setattr(
         train,
@@ -141,8 +170,9 @@ def test_training_sends_speech_batches_and_saves_the_voice(monkeypatch, tmp_path
     assert all(len(kwargs["text_ids"]) == len(kwargs["audio_codes"]) == 4 for kwargs, _ in sent)
     assert [m["talker_loss"] for m in logged] == [0.7] * 3 and logged[0]["code_predictor_loss"] == 5.0
     assert logged[0]["optim/grad_norm"] == 1.0
+    assert rates == [m["lr"] for m in logged] and rates[0] == max(rates)
     assert saves == ["weights-only", "weights-only"]
-    assert result == {"job_id": "job-1", "checkpoint": {"checkpoint_id": "cp_2"}, "speaker": "lj_speech"}
+    assert result == {"job_id": "job-1", "checkpoint": {"checkpoint_id": "cp_2"}, "speaker": "hifitts_9017"}
 
 
 # ─── Speaking ───────────────────────────────────────────────────────────────
@@ -166,3 +196,37 @@ def test_the_word_error_rate_counts_word_edits_over_the_reference():
     assert speak.word_error_rate("the quick brown fox", "the quick brown box") == 0.25
     assert speak.word_error_rate("the quick brown fox", "quick brown fox jumps") == 0.5
     assert speak.word_error_rate("", "anything") == 1.0
+
+
+def test_similarity_is_scored_against_each_lines_recording_and_real_against_real(monkeypatch):
+    # The stub verifier embeds a clip as its first two samples, so each similarity is a known cosine.
+    class Verifier:
+        def eval(self):
+            return self
+
+        def __call__(self, wav, sampling_rate):
+            return SimpleNamespace(embeddings=wav[None, :2])
+
+    loaded = {}
+
+    def from_pretrained(name, revision=None, trust_remote_code=False):
+        loaded.update(name=name, revision=revision, trust_remote_code=trust_remote_code)
+        return Verifier()
+
+    monkeypatch.setattr("transformers.AutoModel.from_pretrained", from_pretrained)
+    rate = task.SAMPLE_RATE
+    results = [
+        {"seconds": 1.0, "audio": ([1.0, 0.0], rate), "recording": torch.tensor([1.0, 0.0] + [0.0] * (rate - 2))},
+        {"seconds": 1.0, "audio": ([0.0, 1.0], rate), "recording": torch.tensor([1.0, 1.0] + [0.0] * (2 * rate - 2))},
+    ]
+
+    summary = speak.compare_with_recordings(speak.Config(checkpoint="voice"), results)
+
+    assert loaded == {
+        "name": "prj-beatrice/unispeech-wavlm-large-ecapa-tdnn-torch-native",
+        "revision": "13ad4fcc740cbd47992bcc2aaa59186d4072b7c9",
+        "trust_remote_code": True,
+    }
+    assert [round(r["similarity"], 4) for r in results] == [1.0, 0.7071]
+    assert [r["pace"] for r in results] == [1.0, 0.5]
+    assert summary["similarity_ceiling"] == pytest.approx(0.7071, abs=1e-4)

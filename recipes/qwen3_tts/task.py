@@ -15,16 +15,18 @@
 """The speech data of the Qwen3-TTS recipe: what ``prepare_data.py`` writes and ``train.py`` sends.
 
 A training row is a transcript's token ids and its utterance as Qwen3-TTS-Tokenizer-12Hz codes (``[frames, 16]``,
-12.5 frames a second). Every batch also carries the reference clip's mel features (``[frames, 128]``), from which the
+12.5 frames a second). Every batch also carries the reference clips' mel features (``[frames, 128]``), from which the
 model takes the voice it learns.
 """
 
 from __future__ import annotations
 
+import math
 import random
 from collections.abc import Iterator
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import field
 from pathlib import Path
 from typing import Any
 
@@ -66,16 +68,25 @@ class Utterance:
 
 @dataclass(frozen=True)
 class SpeechData:
-    """The prepared data: training utterances, held-out transcripts to speak, and the reference voice."""
+    """The prepared data: training utterances, held-out lines to speak, and the reference voice.
+
+    ``ref_mel`` is the mel features of the reference clips laid end to end: the speaker encoder pools them into one
+    embedding, close to the average of the clips' own embeddings and steadier than any single clip's.
+    ``heldout_audio``, when present, holds the real recording of each held-out line at 24 kHz, which ``speak.py``
+    compares the generated speech with.
+    """
 
     train: list[Utterance]
     heldout: list[str]
     ref_mel: torch.Tensor
     ref_text: str
+    heldout_audio: list[torch.Tensor] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.ref_mel.ndim != 2 or self.ref_mel.shape[1] != MEL_BINS:
             raise ValueError(f"ref_mel must be [frames, {MEL_BINS}], got {list(self.ref_mel.shape)}")
+        if self.heldout_audio and len(self.heldout_audio) != len(self.heldout):
+            raise ValueError(f"{len(self.heldout_audio)} held-out recordings for {len(self.heldout)} held-out lines")
 
     def save(self, path: str | Path) -> None:
         torch.save(
@@ -84,6 +95,7 @@ class SpeechData:
                 "heldout": self.heldout,
                 "ref_mel": self.ref_mel,
                 "ref_text": self.ref_text,
+                "heldout_audio": self.heldout_audio,
             },
             path,
         )
@@ -96,16 +108,28 @@ class SpeechData:
             heldout=list(data["heldout"]),
             ref_mel=data["ref_mel"],
             ref_text=data["ref_text"],
+            heldout_audio=list(data.get("heldout_audio") or []),
         )
 
 
 def speech_batch(utterances: Sequence[Utterance], ref_mel: torch.Tensor) -> dict[str, Any]:
-    """The forward/backward keyword arguments of one ``qwen3_tts_sft`` batch."""
+    """The forward/backward keyword arguments of one ``qwen3_tts_sft`` batch. The reference mel features, the bulk of
+    the request, travel in half precision."""
     return {
         "text_ids": [torch.tensor(u.text_ids, dtype=torch.long) for u in utterances],
         "audio_codes": [u.audio_codes.long() for u in utterances],
-        "ref_mel": ref_mel.float(),
+        "ref_mel": ref_mel.half(),
     }
+
+
+def learning_rate(step: int, *, peak: float, total_steps: int, warmup_ratio: float, min_ratio: float) -> float:
+    """The learning rate of ``step``: a linear warmup to ``peak`` over ``warmup_ratio`` of the run, then a cosine decay
+    to ``min_ratio * peak`` at its end."""
+    warmup = max(1, round(warmup_ratio * total_steps))
+    if step < warmup:
+        return peak * (step + 1) / warmup
+    progress = min(1.0, (step - warmup) / max(1, total_steps - warmup))
+    return peak * (min_ratio + (1 - min_ratio) * 0.5 * (1 + math.cos(math.pi * progress)))
 
 
 def epoch_batches(n_rows: int, batch_size: int, seed: int) -> Iterator[list[int]]:
