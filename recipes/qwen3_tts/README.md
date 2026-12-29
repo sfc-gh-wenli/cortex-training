@@ -72,9 +72,10 @@ The loss conditions as generation does. Qwen3-TTS's own `finetuning/sft_12hz.py`
 | Fine-tuned, 2 epochs | 0.022 | 0.732 | 0.070 | 0.645 |
 | Fine-tuned, 6 epochs | 0.005 | 0.770 | 0.023 | 0.689 |
 | Fine-tuned, 10 epochs | 0.006 | 0.761 | 0.030 | 0.695 |
+| The recipe's defaults (6 epochs, H200) | 0.005 | 0.776 | | |
 | Real recordings | 0.027 | 0.751 (ceiling) | 0.057 | 0.631 (ceiling) |
 
-At 6 epochs fine-tuning raises similarity over zero-shot by 0.122 ± 0.025 (p280) and 0.135 ± 0.050 (p251), with the word error rate within noise of zero-shot's. VCTK records each speaker in one session on one microphone, so the held-out lines share the training clips' recording conditions, unlike the narrator's other book: part of the gain, and the scores above the ceiling, may be the room and microphone. The 6-epoch default decays its learning rate over 6 epochs rather than 10, so it ends at a lower rate than the 6-epoch checkpoint here.
+At 6 epochs fine-tuning raises similarity over zero-shot by 0.122 ± 0.025 (p280) and 0.135 ± 0.050 (p251), with the word error rate within noise of zero-shot's. VCTK records each speaker in one session on one microphone, so the held-out lines share the training clips' recording conditions, unlike the narrator's other book: part of the gain, and the scores above the ceiling, may be the room and microphone. A run of the defaults end to end (`prepare_data.py`, then `train.py` with nothing changed) gave p280 a similarity of 0.776, 0.128 ± 0.020 over zero-shot, with a word error rate of 0.005 and the real speaker's pace.
 
 **Hi-Fi TTS narrator 9017** (`dataset=hifi_tts`; 4 hours; 64 held-out lines from a book it did not train on):
 
