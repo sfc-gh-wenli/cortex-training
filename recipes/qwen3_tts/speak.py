@@ -21,7 +21,11 @@ similarity to the recording, with the speaker-verification model Seed-TTS-eval u
 the same similarity between consecutive real recordings: the score of the speaker against themselves, the ceiling.
 Needs the ``qwen-tts`` package, like ``prepare_data.py``:
 
-    python -m recipes.qwen3_tts.speak checkpoint=./voice data_path=/path/to/narrator.pt
+    python -m recipes.qwen3_tts.speak checkpoint=./voice data_path=/path/to/p280.pt
+
+With ``job_id=`` instead of ``checkpoint=``, the lines are spoken by a running sampling job that serves the voice (a
+``vllm_omni`` sampler created from the training job's checkpoint), through ``generate`` with ``output_modality:
+"audio"``, and scored the same way; the job's own speaker is used unless ``speaker=`` names one.
 """
 
 from __future__ import annotations
@@ -41,7 +45,13 @@ logger = logging.getLogger(__name__)
 @chz.chz
 class Config:
     # The custom-voice checkpoint: the directory `cortex-training download-checkpoint` wrote, or the model directory.
-    checkpoint: str
+    checkpoint: str | None = None
+    # Or a running sampling job that serves the voice (and its sampling sub-job, when it has several), with the
+    # connection to reach it: a legacy JSON connection file (config=) or a connections.toml profile (connection=).
+    job_id: str | None = None
+    sub_job_id: str | None = None
+    config: str | None = None
+    connection: str | None = None
     # prepare_data.py's file, whose held-out lines are spoken; or one line with text=.
     data_path: str | None = None
     text: str | None = None
@@ -101,6 +111,51 @@ def held_out_lines(config: Config) -> list[tuple[str, Any]]:
     data = SpeechData.load(config.data_path)
     recordings = data.heldout_audio or [None] * len(data.heldout)
     return list(zip(data.heldout, recordings))[: config.max_texts]
+
+
+def read_pcm_wav(data: bytes) -> tuple[Any, int]:
+    """A 16-bit PCM WAV file as ``(mono float32 samples in [-1, 1), sample rate)``."""
+    import io
+    import wave
+
+    import numpy as np
+
+    with wave.open(io.BytesIO(data)) as wav:
+        if wav.getsampwidth() != 2:
+            raise ValueError(f"expected 16-bit PCM WAV, got {8 * wav.getsampwidth()}-bit samples")
+        frames = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2").reshape(-1, wav.getnchannels())
+        return frames.mean(axis=1).astype(np.float32) / 32768.0, wav.getframerate()
+
+
+def speak_through_job(config: Config, lines: Sequence[tuple[str, Any]]) -> list[dict[str, Any]]:
+    """Each line spoken by the sampling job ``config.job_id``, written as a WAV, with its audio for scoring."""
+    from cortex_training.generated_media import generated_media
+    from recipes.utils import make_client
+
+    client = make_client(config.config, config.connection)
+    out_dir = Path(config.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    results = []
+    for index, (text, recording) in enumerate(lines):
+        params: dict[str, Any] = {"output_modality": "audio", "language": config.language, "seed": config.seed + index}
+        if config.speaker:
+            params["voice"] = config.speaker
+        request_id = client.generate(config.job_id, [text], params, sub_job_id=config.sub_job_id)
+        (item,) = client.poll_request(config.job_id, request_id)["results"]
+        files = [media for media in generated_media(item) if media.type == "audio"]
+        if len(files) != 1 or files[0].format != "wav":
+            raise RuntimeError(f"line {index}: the job returned {[(m.type, m.format) for m in files]}, not one WAV")
+        path = out_dir / f"{index:03d}.wav"
+        path.write_bytes(files[0].data)
+        audio, sr = read_pcm_wav(files[0].data)
+        result = {"text": text, "wav": str(path), "seconds": len(audio) / sr, "audio": (audio, sr)}
+        if item.get("settings"):
+            result["settings"] = item["settings"]
+        if recording is not None:
+            result["recording"] = recording.float().numpy()
+        results.append(result)
+        logger.info("%s: %.1fs  %s", path.name, result["seconds"], text)
+    return results
 
 
 def speak(config: Config, lines: Sequence[tuple[str, Any]]) -> list[dict[str, Any]]:
@@ -176,7 +231,10 @@ def compare_with_recordings(config: Config, results: list[dict[str, Any]]) -> di
 
 def main(config: Config) -> dict[str, Any]:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    results = speak(config, held_out_lines(config))
+    if (config.checkpoint is None) == (config.job_id is None):
+        raise ValueError("pass checkpoint= (a downloaded voice) or job_id= (a sampling job serving it), not both")
+    lines = held_out_lines(config)
+    results = speak_through_job(config, lines) if config.job_id else speak(config, lines)
     summary: dict[str, Any] = {"samples": len(results)}
     if config.asr_model:
         summary["wer"] = check_intelligibility(config, results)

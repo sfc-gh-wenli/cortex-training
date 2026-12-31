@@ -42,6 +42,26 @@ python -m recipes.qwen3_tts.speak checkpoint=./voice data_path=/path/to/p280.pt
 # writes voice_samples/000.wav ... and samples.jsonl, and logs the word error rate and speaker similarity
 ```
 
+To speak through the service instead of downloading the voice, create a sampling job from the checkpoint on the
+vLLM-Omni engine and pass its ID with `job_id=` (scoring still runs locally):
+
+```json
+{
+  "job_type": "sampling",
+  "model_name": "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+  "inference_config": {"n_gpus": 1, "max_seq_len": 4096, "vllm_config": {"engine": "vllm_omni"}},
+  "source_checkpoint_info": {"source_job_id": "JOB_ID", "checkpoint_id": "CHECKPOINT_ID"}
+}
+```
+
+```bash
+python -m recipes.qwen3_tts.speak job_id=SAMPLING_JOB_ID data_path=/path/to/p280.pt
+```
+
+Each line is a `generate` call with `output_modality: "audio"`, answered with a WAV file. On one H200, served lines
+take 2.4 to 3.0 seconds each. They score within noise of the downloaded voice: p280's similarity was 0.769 served,
+against 0.776 offline.
+
 For a smoke run of the whole path, prepare 3 minutes of clips and train for 2 steps:
 
 ```bash

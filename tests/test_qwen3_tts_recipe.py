@@ -199,6 +199,76 @@ def test_the_word_error_rate_counts_word_edits_over_the_reference():
     assert speak.word_error_rate("", "anything") == 1.0
 
 
+def _wav_bytes(samples: np.ndarray, rate: int = 24000) -> bytes:
+    """A mono 16-bit PCM WAV file, as vLLM-Omni's speech serving writes them."""
+    import io
+    import wave
+
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes((np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes())
+    return buffer.getvalue()
+
+
+def test_a_pcm_wav_reads_back_as_float_samples():
+    samples, rate = speak.read_pcm_wav(_wav_bytes(np.array([0.0, 0.5, -0.5]), rate=16000))
+    assert rate == 16000 and samples.dtype == np.float32
+    assert samples.tolist() == pytest.approx([0.0, 0.5, -0.5], abs=1e-4)
+
+
+def test_speak_through_a_sampling_job_asks_each_line_as_audio_and_keeps_the_wav(monkeypatch, tmp_path):
+    wav = _wav_bytes(np.zeros(2400, dtype=np.float32))
+    requests = []
+
+    class Client:
+        def generate(self, job_id, prompts, sampling_params, sub_job_id=None):
+            requests.append((job_id, prompts, sampling_params, sub_job_id))
+            return f"req-{len(requests)}"
+
+        def poll_request(self, job_id, request_id):
+            # poll_request returns a generate result's tensors as lists, the WAV's bytes as byte values.
+            media = {"type": "audio", "format": "wav", "data": list(wav)}
+            return {"results": [{"media": [media], "settings": {"voice": "vctk_p280", "sample_rate": 24000}}]}
+
+    monkeypatch.setattr("recipes.utils.make_client", lambda config, connection: Client())
+    config = speak.Config(job_id="job-1", sub_job_id="sub-0", speaker="vctk_p280", out_dir=str(tmp_path), seed=5)
+    lines = [("Please call Stella.", torch.zeros(2400)), ("Ask her to bring these things.", None)]
+
+    results = speak.speak_through_job(config, lines)
+
+    assert [r[2] for r in requests] == [
+        {"output_modality": "audio", "language": "English", "seed": 5, "voice": "vctk_p280"},
+        {"output_modality": "audio", "language": "English", "seed": 6, "voice": "vctk_p280"},
+    ]
+    assert {(r[0], r[3]) for r in requests} == {("job-1", "sub-0")}
+    assert (tmp_path / "000.wav").read_bytes() == wav
+    assert results[0]["seconds"] == pytest.approx(0.1) and results[0]["audio"][1] == 24000
+    assert "recording" in results[0] and "recording" not in results[1]
+
+
+def test_speak_through_a_sampling_job_refuses_a_result_without_one_wav(monkeypatch, tmp_path):
+    class Client:
+        def generate(self, *args, **kwargs):
+            return "req"
+
+        def poll_request(self, job_id, request_id):
+            return {"results": [{"text": "", "media": []}]}
+
+    monkeypatch.setattr("recipes.utils.make_client", lambda config, connection: Client())
+    with pytest.raises(RuntimeError, match=r"line 0: the job returned \[\], not one WAV"):
+        speak.speak_through_job(speak.Config(job_id="job-1", out_dir=str(tmp_path)), [("hi", None)])
+
+
+def test_speak_takes_a_checkpoint_or_a_job_but_not_both():
+    with pytest.raises(ValueError, match="pass checkpoint= .* or job_id="):
+        speak.main(speak.Config(text="hi"))
+    with pytest.raises(ValueError, match="not both"):
+        speak.main(speak.Config(text="hi", checkpoint="voice", job_id="job-1"))
+
+
 def test_a_vctk_speaker_splits_into_reference_heldout_and_training_clips():
     from recipes.qwen3_tts import prepare_data
 
