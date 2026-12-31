@@ -391,6 +391,24 @@ supported`. The short alias `log_prob` is rejected the same way.
 | `get_request_status(job_id, request_id, max_events=None, cursor=None)` | status dict | |
 | `cancel_request(job_id, request_id, ...)` | response dict | |
 
+### Generated media
+
+A sampling sub-job that generates media (speech from a text-to-speech model,
+images or video) returns each file as an item of the result's `media` list,
+with its `type` (`"audio"`, `"image"` or `"video"`), its `format` (`"wav"`,
+`"png"` or `"mp4"`) and its bytes in `data`. `cortex_training.generated_media`
+returns them as bytes, whether the result carried them as a `uint8` tensor or as
+base64 text:
+
+```python
+from cortex_training.generated_media import generated_media
+
+request_id = client.generate(job_id, ["Please call Stella."], {"output_modality": "audio", "voice": "vctk_p280"})
+(result,) = client.poll_request(job_id, request_id)["results"]
+(speech,) = generated_media(result)
+Path("stella.wav").write_bytes(speech.data)  # speech.type == "audio", speech.format == "wav"
+```
+
 A training sub-job with router replay picks how forward/backward treats rows
 whose routing no sampling worker holds with `router_replay["mode"]` in the
 `extra_training` argument of `SubJobConfig.training_job(...)`, together with

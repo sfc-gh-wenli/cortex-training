@@ -66,6 +66,7 @@ include = [
     "src/cortex_training/client/core.py",
     "src/cortex_training/model_deployment.py",
     "src/cortex_training/_artifact_download.py",
+    "src/cortex_training/generated_media.py",
 ]
 
 [tool.ruff.lint]
